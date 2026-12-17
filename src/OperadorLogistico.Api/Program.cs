@@ -1,79 +1,36 @@
 using OperadorLogistico.Infrastructure.Sap;
-using System.Reflection;
-using Microsoft.OpenApi;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Configurar rutas de controladores en minúsculas (lowercase URLs)
 builder.Services.AddRouting(options => options.LowercaseUrls = true);
 
-// Configuración de Controllers y Swagger
+// Configuración de Controllers
 builder.Services.AddControllers();
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen(c =>
-{
-    c.SwaggerDoc("v1", new()
-    {
-        Title = "Operador Logístico API SAP",
-        Version = "v1",
-        Description = "API RESTful para integración con SAP vía RFC / NCo"
-    });
-    
-    // Configurar Swagger para leer los comentarios XML de documentación y ejemplos
-    var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
-    var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
-    if (File.Exists(xmlPath))
-    {
-        c.IncludeXmlComments(xmlPath);
-    }
-    
-    // Asignar nombres de grupo/etiqueta a los tags de Swagger
-    c.TagActionsBy(api => new[] { api.GroupName ?? api.ActionDescriptor.RouteValues["controller"] ?? "SAP" });
-    c.DocInclusionPredicate((name, api) => true);
-
-    // Configuración de seguridad para x-api-key en Swagger
-    var apiScheme = new OpenApiSecurityScheme
-    {
-        Description = "Cabecera x-api-key requerida para consumir el puente de SAP",
-        Type = SecuritySchemeType.ApiKey,
-        Name = "x-api-key",
-        In = ParameterLocation.Header,
-        Scheme = "ApiKeyScheme"
-    };
-
-    c.AddSecurityDefinition("ApiKey", apiScheme);
-
-    c.AddSecurityRequirement(doc => new OpenApiSecurityRequirement
-    {
-        {
-            new OpenApiSecuritySchemeReference("ApiKey", doc),
-            new List<string>()
-        }
-    });
-});
 
 // Registro de la Infraestructura SAP pasando la configuración
 builder.Services.AddSapInfrastructure(builder.Configuration);
 
 var app = builder.Build();
 
-// Habilitar Swagger
-app.UseSwagger();
-app.UseSwaggerUI(c =>
-{
-    c.SwaggerEndpoint("./v1/swagger.json", "Operador Logístico API v1");
-    c.RoutePrefix = "swagger"; // Swagger disponible en /swagger
-});
-
 app.UseHttpsRedirection();
+
+// Cabeceras de seguridad HTTP (HSTS, no-cache, nosniff)
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+    context.Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+    context.Response.Headers["Pragma"] = "no-cache";
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    await next();
+});
 
 // Middleware para validar x-api-key en .NET
 app.Use(async (context, next) =>
 {
-    // Omitir validación en Swagger, endpoints de salud y prueba de conexión a SAP
+    // Omitir validación en endpoints de salud y prueba de conexión a SAP
     var path = context.Request.Path.Value ?? string.Empty;
-    if (path.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase) || 
-        path == "/" || 
+    if (path == "/" || 
         path == "/health" || 
         path.EndsWith("/probar-conexion", StringComparison.OrdinalIgnoreCase))
     {

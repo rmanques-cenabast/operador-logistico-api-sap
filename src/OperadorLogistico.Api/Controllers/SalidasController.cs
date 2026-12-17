@@ -37,8 +37,8 @@ public class SalidasController : ControllerBase
         if (desplazamiento < 0) return BadRequest("desplazamiento debe ser mayor o igual a cero.");
         var request = new ConsultaEntregasRequestDto
         {
-            FechaDesde = fechaDesde ?? new DateTime(2026, 1, 1),
-            FechaHasta = fechaHasta ?? new DateTime(2026, 7, 31),
+            FechaDesde = fechaDesde ?? DateTime.Today.AddMonths(-4),
+            FechaHasta = fechaHasta ?? DateTime.Today,
             Centro = string.IsNullOrWhiteSpace(centro) ? "6000" : centro,
             Almacen = almacen,
             SoloPendientes = soloPendientes ?? true,

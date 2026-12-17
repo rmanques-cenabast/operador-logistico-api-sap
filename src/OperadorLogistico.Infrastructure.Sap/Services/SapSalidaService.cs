@@ -20,8 +20,8 @@ public class SapSalidaService : ISapSalidaService
 
     public async Task<ConsultaEntregasResponseDto> ConsultarEntregasSalidaAsync(ConsultaEntregasRequestDto request)
     {
-        var fechaDesde = request.FechaDesde ?? new DateTime(2026, 1, 1);
-        var fechaHasta = request.FechaHasta ?? new DateTime(2026, 12, 31);
+        var fechaDesde = request.FechaDesde ?? DateTime.Today.AddMonths(-4);
+        var fechaHasta = request.FechaHasta ?? DateTime.Today;
 
         var response = new ConsultaEntregasResponseDto
         {
@@ -434,11 +434,6 @@ public class SapSalidaService : ISapSalidaService
                     {
                         decimal.TryParse(cols[4].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out cant);
                     }
-                    // Si aún así es 0 o menor, asegurar mínimo 1 para no descartar la entrega de SAP
-                    if (cant <= 0)
-                    {
-                        cant = 1;
-                    }
 
                     string meins = cols.Length > 5 ? cols[5].Trim() : "UN";
                     string werks = cols.Length > 6 ? cols[6].Trim() : centro;
@@ -763,6 +758,33 @@ public class SapSalidaService : ISapSalidaService
                         _logger.LogInformation("Creando partición de lotes estructural en SAP para entrega {Vbeln} con BAPI_OUTB_DELIVERY_CHANGE...", vbelnFormateado);
                         bapiChange.Invoke(destination);
 
+                        // Validar tabla RETURN antes de confirmar la partición de lotes
+                        IRfcTable bapiReturn = bapiChange.GetTable("RETURN");
+                        bool bapiSplitError = false;
+                        for (int rIdx = 0; rIdx < bapiReturn.RowCount; rIdx++)
+                        {
+                            var rType = bapiReturn[rIdx].GetString("TYPE");
+                            if (rType == "E" || rType == "A")
+                            {
+                                bapiSplitError = true;
+                                response.Mensajes.Add(new BapiReturnMessageDto
+                                {
+                                    Tipo = rType,
+                                    IdMensaje = bapiReturn[rIdx].GetString("ID"),
+                                    NumeroMensaje = bapiReturn[rIdx].GetString("NUMBER"),
+                                    Mensaje = bapiReturn[rIdx].GetString("MESSAGE")
+                                });
+                            }
+                        }
+
+                        if (bapiSplitError)
+                        {
+                            IRfcFunction rollbackBapi = repository.CreateFunction("BAPI_TRANSACTION_ROLLBACK");
+                            rollbackBapi.Invoke(destination);
+                            response.Exitoso = false;
+                            return response;
+                        }
+
                         IRfcFunction commitBapi = repository.CreateFunction("BAPI_TRANSACTION_COMMIT");
                         commitBapi.SetValue("WAIT", "X");
                         commitBapi.Invoke(destination);
@@ -863,7 +885,7 @@ public class SapSalidaService : ISapSalidaService
                         }
                         rfcMchb.Invoke(destination);
                         IRfcTable mData = rfcMchb.GetTable("DATA");
-                        var lotesConStock = new List<string>();
+                        var stockPorLote = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
                         for (int m = 0; m < mData.RowCount; m++)
                         {
                             string[] mp = mData[m].GetString("WA").Split('|');
@@ -872,19 +894,24 @@ public class SapSalidaService : ISapSalidaService
                                 decimal.TryParse(mp[1].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out decimal stock);
                                 if (stock > 0)
                                 {
-                                    lotesConStock.Add(mp[0].Trim());
+                                    stockPorLote[mp[0].Trim()] = stock;
                                 }
                             }
                         }
 
-                        if (lotesConStock.Count > 0)
+                        if (string.IsNullOrWhiteSpace(loteFinal) || !stockPorLote.TryGetValue(loteFinal, out decimal stockDisponible) || stockDisponible < item.CantidadDespachada)
                         {
-                            if (string.IsNullOrWhiteSpace(loteFinal) || !lotesConStock.Contains(loteFinal))
+                            _logger.LogWarning("Lote '{LoteEnviado}' para material {Matnr} (pos {Pos}) no existe o no tiene stock suficiente en SAP (requerido: {Req}).",
+                                loteFinal, item.CodigoMaterial, item.Posicion, item.CantidadDespachada);
+                            response.Exitoso = false;
+                            response.Mensajes.Add(new BapiReturnMessageDto
                             {
-                                _logger.LogInformation("Lote '{LoteEnviado}' no válido o sin stock en SAP. Usando lote con stock disponible: '{LoteReal}'",
-                                    loteFinal, lotesConStock[0]);
-                                loteFinal = lotesConStock[0];
-                            }
+                                Tipo = "E",
+                                IdMensaje = "ZOL",
+                                NumeroMensaje = "001",
+                                Mensaje = $"El lote '{loteFinal}' para el material {item.CodigoMaterial} (pos {item.Posicion}) no existe o no tiene stock suficiente en SAP (requerido: {item.CantidadDespachada})."
+                            });
+                            return response;
                         }
                     }
                     catch (Exception exMchb)
@@ -1124,24 +1151,9 @@ public class SapSalidaService : ISapSalidaService
                     }
                 }
 
-                // Si SAP reporta período cerrado (M7 053), reintentar automáticamente con último día del período abierto (20261031)
                 if (periodoCerradoM7)
                 {
-                    _logger.LogWarning("SAP reportó período contable cerrado para {Fecha}. Reintentando PGI con último día de período abierto (20261031)...", fechaContab);
-                    IRfcFunction retryPgi = repository.CreateFunction("WS_DELIVERY_UPDATE");
-                    retryPgi.SetValue("DELIVERY", vbelnFormateado);
-                    retryPgi.SetValue("SYNCHRON", "X");
-                    retryPgi.SetValue("COMMIT", "X");
-                    try { retryPgi.SetValue("IF_DATABASE_UPDATE", "1"); } catch { }
-                    try { retryPgi.SetValue("IF_ERROR_MESSAGES_SEND_0", "X"); } catch { }
-
-                    IRfcStructure retryVbkok = retryPgi.GetStructure("VBKOK_WA");
-                    retryVbkok.SetValue("VBELN_VL", vbelnFormateado);
-                    try { retryVbkok.SetValue("VBELN", vbelnFormateado); } catch { }
-                    retryVbkok.SetValue("WABUC", "X");
-                    retryVbkok.SetValue("WADAT_IST", "20261031");
-                    retryPgi.Invoke(destination);
-                    protTable2 = retryPgi.GetTable("PROT");
+                    _logger.LogWarning("SAP reportó período contable cerrado (M7 053) para fecha {Fecha}. No se aplicará fecha fija; devolviendo error real de SAP.", fechaContab);
                 }
 
                 for (int i = 0; i < protTable2.RowCount; i++)
@@ -1441,48 +1453,10 @@ public class SapSalidaService : ISapSalidaService
                 }
             }
 
-            // Paso 1: Solo Picking y asignación de lote SIN WABUC
-            IRfcFunction step1 = repository.CreateFunction("WS_DELIVERY_UPDATE");
-            step1.SetValue("DELIVERY", vbelnFmt);
-            step1.SetValue("UPDATE_PICKING", "X");
-            step1.SetValue("SYNCHRON", "X");
-            IRfcStructure tkok = step1.GetStructure("VBKOK_WA");
-            tkok.SetValue("VBELN_VL", vbelnFmt);
-            tkok.SetValue("VBELN", vbelnFmt);
-            tkok.SetValue("KOMUE", "X");
-
-            IRfcTable tpok = step1.GetTable("VBPOK_TAB");
-            IRfcStructure trow = tpok.Metadata.LineType.CreateStructure();
-            trow.SetValue("VBELN_VL", vbelnFmt);
-            trow.SetValue("POSNR_VL", "000010");
-            trow.SetValue("VBELN", vbelnFmt);
-            trow.SetValue("POSNN", "000010");
-            trow.SetValue("MATNR", matnr);
-            trow.SetValue("CHARG", loteConStock);
-            trow.SetValue("WERKS", werks);
-            trow.SetValue("LGORT", lgort);
-            trow.SetValue("PIKMG", cant);
-            try { trow.SetValue("LIANP", "X"); } catch { }
-            try { trow.SetValue("KZKFG", "X"); } catch { }
-            tpok.Append(trow);
-
-            step1.Invoke(destination);
-            IRfcTable tprot = step1.GetTable("PROT");
-            var msgs = new List<string>();
-            for (int p = 0; p < tprot.RowCount; p++)
-            {
-                msgs.Add($"{tprot[p].GetString("MSGTY")} {tprot[p].GetString("MSGID")} {tprot[p].GetString("MSGNO")}: {tprot[p].GetString("MSGV1")} {tprot[p].GetString("MSGV2")}");
-            }
-            res["PASO1_PICKING_PROT"] = msgs;
-            res["PASO1_LOTE_USADO"] = loteConStock;
-            res["PASO1_CANT_USADA"] = cant;
-
-            try
-            {
-                IRfcFunction rollback = repository.CreateFunction("BAPI_TRANSACTION_ROLLBACK");
-                rollback.Invoke(destination);
-            }
-            catch { }
+            // Diagnóstico 100% de solo lectura (sin ejecutar WS_DELIVERY_UPDATE ni mutar entregas en SAP)
+            res["PASO1_LOTE_DISPONIBLE_MCHB"] = loteConStock;
+            res["PASO1_CANT_LIPS"] = cant;
+            res["MODO"] = "SOLO_LECTURA";
         }
         catch (Exception exTest)
         {
