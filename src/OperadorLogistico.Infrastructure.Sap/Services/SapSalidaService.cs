@@ -582,10 +582,6 @@ public class SapSalidaService : ISapSalidaService
             try
             {
                 var repository = destination.Repository;
-
-                // Llamada a WS_DELIVERY_UPDATE para contabilizar Post Goods Issue (Mov. 601)
-                IRfcFunction deliveryUpdate = repository.CreateFunction("WS_DELIVERY_UPDATE");
-                
                 var vbelnFormateado = request.NumeroEntregaSap.Trim().PadLeft(10, '0');
 
                 // 0. Verificar si la entrega ya posee fecha real de salida (WADAT_IST) en SAP
@@ -632,48 +628,20 @@ public class SapSalidaService : ISapSalidaService
                 }
                 catch { }
 
-                // 1. Consultar datos de LIPS de la entrega para obtener WERKS, LGORT, CHARG, VRKME y CHSPL (partición de lotes)
-                var lipsPosiciones = new Dictionary<string, (string werks, string lgort, string charg, string vrkme, decimal lfimg, string chspl)>();
-                try
-                {
-                    IRfcFunction rfcLips = repository.CreateFunction("RFC_READ_TABLE");
-                    rfcLips.SetValue("QUERY_TABLE", "LIPS");
-                    rfcLips.SetValue("DELIMITER", "|");
-                    IRfcTable opt = rfcLips.GetTable("OPTIONS");
-                    IRfcStructure oRow = opt.Metadata.LineType.CreateStructure();
-                    oRow.SetValue("TEXT", $"VBELN = '{vbelnFormateado}'");
-                    opt.Append(oRow);
-                    IRfcTable flds = rfcLips.GetTable("FIELDS");
-                    foreach (var f in new[] { "POSNR", "WERKS", "LGORT", "CHARG", "VRKME", "LFIMG", "CHSPL" })
-                    {
-                        IRfcStructure fRow = flds.Metadata.LineType.CreateStructure();
-                        fRow.SetValue("FIELDNAME", f);
-                        flds.Append(fRow);
-                    }
-                    rfcLips.Invoke(destination);
-                    IRfcTable data = rfcLips.GetTable("DATA");
-                    for (int k = 0; k < data.RowCount; k++)
-                    {
-                        string[] p = data[k].GetString("WA").Split('|');
-                        if (p.Length >= 5)
-                        {
-                            decimal.TryParse(p.Length > 5 ? p[5].Trim() : "0", NumberStyles.Any, CultureInfo.InvariantCulture, out decimal cantLips);
-                            string chspl = p.Length > 6 ? p[6].Trim() : "";
-                            lipsPosiciones[p[0].Trim().PadLeft(6, '0')] = (p[1].Trim(), p[2].Trim(), p[3].Trim(), p[4].Trim(), cantLips, chspl);
-                        }
-                    }
-                }
-                catch (Exception exLips)
-                {
-                    _logger.LogWarning(exLips, "No se pudo pre-consultar LIPS para entrega {Vbeln}", vbelnFormateado);
-                }
+                // 1. Consultar datos completos de LIPS de la entrega (incluye UECHA, MATNR, MEINS, UMVKZ, UMVKN y CHSPL)
+                var lipsPosiciones = ConsultarPosicionesLipsParaDespacho(destination, repository, vbelnFormateado);
 
                 // PASO 0: Crear la partición de lotes en la entrega mediante BAPI_OUTB_DELIVERY_CHANGE
-                // Regla SAP: La posición madre (000010) debe quedar con cantidad 0 y la subposición (900001) creada con lote y cantidad.
+                // Regla SAP: La posición madre (000010) debe quedar con cantidad 0 y la subposición (900001+) creada con lote y cantidad.
                 try
                 {
-                    int splitCounter = 900001;
+                    int maxExistingSplit = lipsPosiciones.Keys
+                        .Select(k => int.TryParse(k, out int p) && p >= 900000 ? p : 900000)
+                        .DefaultIfEmpty(900000)
+                        .Max();
+                    int splitCounter = maxExistingSplit + 1;
                     bool tieneItemsParaSplit = false;
+                    var reducedMainPositions = new HashSet<string>();
 
                     IRfcFunction bapiChange = repository.CreateFunction("BAPI_OUTB_DELIVERY_CHANGE");
                     IRfcStructure headerData = bapiChange.GetStructure("HEADER_DATA");
@@ -695,15 +663,22 @@ public class SapSalidaService : ISapSalidaService
 
                         string chargLips = "";
                         string chspl = "";
+                        string vrkmeLips0 = "";
+                        string meinsLips0 = "";
+                        int umvkz = 1;
+                        int umvkn = 1;
                         if (lipsPosiciones.TryGetValue(posFmt, out var lp))
                         {
-                            chargLips = lp.charg;
-                            chspl = lp.chspl;
-                            if (lp.lfimg > 0 && cant > lp.lfimg) cant = lp.lfimg;
+                            chargLips = lp.Charg;
+                            chspl = lp.Chspl;
+                            vrkmeLips0 = lp.Vrkme;
+                            meinsLips0 = lp.Meins;
+                            umvkz = lp.Umvkz > 0 ? lp.Umvkz : 1;
+                            umvkn = lp.Umvkn > 0 ? lp.Umvkn : 1;
+                            if (lp.Lfimg > 0 && cant > lp.Lfimg) cant = lp.Lfimg;
                         }
 
-                        string? existingSplit = lipsPosiciones.Keys
-                            .FirstOrDefault(k => int.TryParse(k, out int p) && p >= 900000 && lipsPosiciones[k].charg == lote);
+                        string? existingSplit = BuscarSubposicionLoteEnLips(lipsPosiciones, posFmt, matnrPadded, lote, null);
 
                         bool necesitaSplit = (!string.IsNullOrWhiteSpace(lote) && string.IsNullOrWhiteSpace(chargLips))
                             || chspl == "X";
@@ -714,22 +689,27 @@ public class SapSalidaService : ISapSalidaService
                             string subposStr = splitCounter.ToString().PadLeft(6, '0');
                             splitCounter++;
 
-                            // 1. Reducir la posición principal a 0 de entrega
-                            IRfcStructure itMain = itemData.Metadata.LineType.CreateStructure();
-                            itMain.SetValue("DELIV_NUMB", vbelnFormateado);
-                            itMain.SetValue("DELIV_ITEM", posFmt);
-                            itMain.SetValue("MATERIAL", matnrPadded);
-                            itMain.SetValue("DLV_QTY", 0);
-                            itMain.SetValue("DLV_QTY_IMUNIT", 0);
-                            itMain.SetValue("FACT_UNIT_NOM", 1);
-                            itMain.SetValue("FACT_UNIT_DENOM", 1);
-                            itemData.Append(itMain);
+                            // 1. Reducir la posición principal a 0 de entrega (solo una vez por posición madre)
+                            if (reducedMainPositions.Add(posFmt))
+                            {
+                                IRfcStructure itMain = itemData.Metadata.LineType.CreateStructure();
+                                itMain.SetValue("DELIV_NUMB", vbelnFormateado);
+                                itMain.SetValue("DELIV_ITEM", posFmt);
+                                itMain.SetValue("MATERIAL", matnrPadded);
+                                itMain.SetValue("DLV_QTY", 0);
+                                itMain.SetValue("DLV_QTY_IMUNIT", 0);
+                                itMain.SetValue("FACT_UNIT_NOM", umvkz);
+                                itMain.SetValue("FACT_UNIT_DENOM", umvkn);
+                                itemData.Append(itMain);
 
-                            IRfcStructure ctMain = itemControl.Metadata.LineType.CreateStructure();
-                            ctMain.SetValue("DELIV_NUMB", vbelnFormateado);
-                            ctMain.SetValue("DELIV_ITEM", posFmt);
-                            ctMain.SetValue("CHG_DELQTY", "X");
-                            itemControl.Append(ctMain);
+                                IRfcStructure ctMain = itemControl.Metadata.LineType.CreateStructure();
+                                ctMain.SetValue("DELIV_NUMB", vbelnFormateado);
+                                ctMain.SetValue("DELIV_ITEM", posFmt);
+                                ctMain.SetValue("CHG_DELQTY", "X");
+                                itemControl.Append(ctMain);
+                            }
+
+                            decimal cantBase = umvkn > 0 ? Math.Round(cant * umvkz / umvkn, 3) : cant;
 
                             // 2. Crear subposición con el lote y la cantidad
                             IRfcStructure itSplit = itemData.Metadata.LineType.CreateStructure();
@@ -738,11 +718,13 @@ public class SapSalidaService : ISapSalidaService
                             itSplit.SetValue("MATERIAL", matnrPadded);
                             itSplit.SetValue("BATCH", lote);
                             itSplit.SetValue("DLV_QTY", cant);
-                            itSplit.SetValue("DLV_QTY_IMUNIT", cant);
+                            itSplit.SetValue("DLV_QTY_IMUNIT", cantBase);
                             itSplit.SetValue("HIERARITEM", posFmt);
                             itSplit.SetValue("USEHIERITM", "1");
-                            itSplit.SetValue("FACT_UNIT_NOM", 1);
-                            itSplit.SetValue("FACT_UNIT_DENOM", 1);
+                            itSplit.SetValue("FACT_UNIT_NOM", umvkz);
+                            itSplit.SetValue("FACT_UNIT_DENOM", umvkn);
+                            if (!string.IsNullOrWhiteSpace(vrkmeLips0)) { try { itSplit.SetValue("SALES_UNIT", vrkmeLips0); } catch { } }
+                            if (!string.IsNullOrWhiteSpace(meinsLips0)) { try { itSplit.SetValue("BASE_UOM", meinsLips0); } catch { } }
                             itemData.Append(itSplit);
 
                             IRfcStructure ctSplit = itemControl.Metadata.LineType.CreateStructure();
@@ -789,34 +771,8 @@ public class SapSalidaService : ISapSalidaService
                         commitBapi.SetValue("WAIT", "X");
                         commitBapi.Invoke(destination);
 
-                        // Re-consultar LIPS para refrescar las subposiciones generadas
-                        lipsPosiciones.Clear();
-                        IRfcFunction rfcLipsReload = repository.CreateFunction("RFC_READ_TABLE");
-                        rfcLipsReload.SetValue("QUERY_TABLE", "LIPS");
-                        rfcLipsReload.SetValue("DELIMITER", "|");
-                        IRfcTable optReload = rfcLipsReload.GetTable("OPTIONS");
-                        IRfcStructure oRowReload = optReload.Metadata.LineType.CreateStructure();
-                        oRowReload.SetValue("TEXT", $"VBELN = '{vbelnFormateado}'");
-                        optReload.Append(oRowReload);
-                        IRfcTable fldsReload = rfcLipsReload.GetTable("FIELDS");
-                        foreach (var f in new[] { "POSNR", "WERKS", "LGORT", "CHARG", "VRKME", "LFIMG", "CHSPL" })
-                        {
-                            IRfcStructure fRow = fldsReload.Metadata.LineType.CreateStructure();
-                            fRow.SetValue("FIELDNAME", f);
-                            fldsReload.Append(fRow);
-                        }
-                        rfcLipsReload.Invoke(destination);
-                        IRfcTable dataReload = rfcLipsReload.GetTable("DATA");
-                        for (int k = 0; k < dataReload.RowCount; k++)
-                        {
-                            string[] p = dataReload[k].GetString("WA").Split('|');
-                            if (p.Length >= 5)
-                            {
-                                decimal.TryParse(p.Length > 5 ? p[5].Trim() : "0", NumberStyles.Any, CultureInfo.InvariantCulture, out decimal cantLips);
-                                string chsplReload = p.Length > 6 ? p[6].Trim() : "";
-                                lipsPosiciones[p[0].Trim().PadLeft(6, '0')] = (p[1].Trim(), p[2].Trim(), p[3].Trim(), p[4].Trim(), cantLips, chsplReload);
-                            }
-                        }
+                        // Re-consultar LIPS para refrescar las subposiciones generadas (900001+) con sus unidades y factores reales
+                        lipsPosiciones = ConsultarPosicionesLipsParaDespacho(destination, repository, vbelnFormateado);
                     }
                 }
                 catch (Exception exBapi)
@@ -824,7 +780,7 @@ public class SapSalidaService : ISapSalidaService
                     _logger.LogWarning(exBapi, "Error o función BAPI_OUTB_DELIVERY_CHANGE no aplicable para entrega {Entrega}", vbelnFormateado);
                 }
 
-                // PASO 1: Actualizar picking y lotes en la entrega (sin contabilizar aún WABUC)
+                // PASO 1: Actualizar cantidades de picking (PIKMG) y lotes en la entrega (sin contabilizar aún WABUC)
                 IRfcFunction step1Update = repository.CreateFunction("WS_DELIVERY_UPDATE");
                 step1Update.SetValue("DELIVERY", vbelnFormateado);
                 step1Update.SetValue("UPDATE_PICKING", "X");
@@ -836,36 +792,51 @@ public class SapSalidaService : ISapSalidaService
                 IRfcStructure vbkok1 = step1Update.GetStructure("VBKOK_WA");
                 vbkok1.SetValue("VBELN_VL", vbelnFormateado);
                 try { vbkok1.SetValue("VBELN", vbelnFormateado); } catch { }
-                try { vbkok1.SetValue("KOMUE", "X"); } catch { }
-                try { vbkok1.SetValue("KZEFF", "X"); } catch { }
 
                 IRfcTable vbpok = step1Update.GetTable("VBPOK_TAB");
-                int nextSplitPos = 900001;
+                int nextSplitPos = lipsPosiciones.Keys
+                    .Select(k => int.TryParse(k, out int p) && p >= 900000 ? p : 900000)
+                    .DefaultIfEmpty(900000)
+                    .Max() + 1;
+                var usedSplitPositions = new HashSet<string>();
+                bool hayPickingParcial = false;
+
                 foreach (var item in request.Items)
                 {
                     string posFmt = item.Posicion.ToString().PadLeft(6, '0');
-                    string werks = "6000";
-                    string lgort = "6101";
-                    string chargOriginalLips = "";
-                    string vrkmeLips = "";
-                    string chsplLips = "";
-                    decimal cantAjustada = item.CantidadDespachada;
+                    string matnrPadded = item.CodigoMaterial.Trim().PadLeft(18, '0');
+                    string loteSolicitado = item.LoteSap?.Trim() ?? string.Empty;
 
-                    if (lipsPosiciones.TryGetValue(posFmt, out var lp))
+                    lipsPosiciones.TryGetValue(posFmt, out var lpMain);
+                    string loteFinal = !string.IsNullOrWhiteSpace(lpMain?.Charg) ? lpMain.Charg : loteSolicitado;
+
+                    // Buscar si ya existe en LIPS la subposición (900001+) creada por el Paso 0 para esta posición/lote
+                    string? existingSplitPos = BuscarSubposicionLoteEnLips(lipsPosiciones, posFmt, matnrPadded, loteFinal, usedSplitPositions);
+                    if (!string.IsNullOrWhiteSpace(existingSplitPos))
                     {
-                        if (!string.IsNullOrWhiteSpace(lp.werks)) werks = lp.werks;
-                        if (!string.IsNullOrWhiteSpace(lp.lgort)) lgort = lp.lgort;
-                        chargOriginalLips = lp.charg;
-                        vrkmeLips = lp.vrkme;
-                        chsplLips = lp.chspl;
-                        if (lp.lfimg > 0 && cantAjustada > lp.lfimg)
-                        {
-                            cantAjustada = lp.lfimg;
-                        }
+                        usedSplitPositions.Add(existingSplitPos);
                     }
 
-                    string matnrPadded = item.CodigoMaterial.Trim().PadLeft(18, '0');
-                    string loteFinal = !string.IsNullOrWhiteSpace(chargOriginalLips) ? chargOriginalLips : (item.LoteSap?.Trim() ?? string.Empty);
+                    // Usar los datos reales de la subposición (900001+) si ya existe, o de la posición principal
+                    var lpTarget = (!string.IsNullOrWhiteSpace(existingSplitPos) && lipsPosiciones.TryGetValue(existingSplitPos, out var lpSub))
+                        ? lpSub
+                        : lpMain;
+
+                    string werks = !string.IsNullOrWhiteSpace(lpTarget?.Werks) ? lpTarget.Werks : (!string.IsNullOrWhiteSpace(lpMain?.Werks) ? lpMain.Werks : "6000");
+                    string lgort = !string.IsNullOrWhiteSpace(lpTarget?.Lgort) ? lpTarget.Lgort : (!string.IsNullOrWhiteSpace(lpMain?.Lgort) ? lpMain.Lgort : "6101");
+                    string chargOriginalLips = lpMain?.Charg ?? "";
+                    string vrkmeLips = !string.IsNullOrWhiteSpace(lpTarget?.Vrkme) ? lpTarget.Vrkme : (lpMain?.Vrkme ?? "");
+                    string meinsLips = !string.IsNullOrWhiteSpace(lpTarget?.Meins) ? lpTarget.Meins : (lpMain?.Meins ?? "");
+                    string chsplLips = lpMain?.Chspl ?? "";
+                    int umvkz = (lpTarget?.Umvkz > 0 ? lpTarget.Umvkz : (lpMain?.Umvkz > 0 ? lpMain.Umvkz : 1));
+                    int umvkn = (lpTarget?.Umvkn > 0 ? lpTarget.Umvkn : (lpMain?.Umvkn > 0 ? lpMain.Umvkn : 1));
+                    decimal lfimgTarget = lpTarget?.Lfimg ?? 0m;
+
+                    decimal cantAjustada = item.CantidadDespachada;
+                    if (lfimgTarget > 0 && cantAjustada > lfimgTarget)
+                    {
+                        cantAjustada = lfimgTarget;
+                    }
 
                     try
                     {
@@ -899,17 +870,18 @@ public class SapSalidaService : ISapSalidaService
                             }
                         }
 
-                        if (string.IsNullOrWhiteSpace(loteFinal) || !stockPorLote.TryGetValue(loteFinal, out decimal stockDisponible) || stockDisponible < item.CantidadDespachada)
+                        decimal cantBaseRequerida = umvkn > 0 ? Math.Round(cantAjustada * umvkz / umvkn, 3) : cantAjustada;
+                        if (string.IsNullOrWhiteSpace(loteFinal) || !stockPorLote.TryGetValue(loteFinal, out decimal stockDisponible) || stockDisponible < cantBaseRequerida)
                         {
-                            _logger.LogWarning("Lote '{LoteEnviado}' para material {Matnr} (pos {Pos}) no existe o no tiene stock suficiente en SAP (requerido: {Req}).",
-                                loteFinal, item.CodigoMaterial, item.Posicion, item.CantidadDespachada);
+                            _logger.LogWarning("Lote '{LoteEnviado}' para material {Matnr} (pos {Pos}) no existe o no tiene stock suficiente en SAP (requerido: {Req} {UomBase}, disponible: {Disp}).",
+                                loteFinal, item.CodigoMaterial, item.Posicion, cantBaseRequerida, meinsLips, stockPorLote.GetValueOrDefault(loteFinal, 0m));
                             response.Exitoso = false;
                             response.Mensajes.Add(new BapiReturnMessageDto
                             {
                                 Tipo = "E",
                                 IdMensaje = "ZOL",
                                 NumeroMensaje = "001",
-                                Mensaje = $"El lote '{loteFinal}' para el material {item.CodigoMaterial} (pos {item.Posicion}) no existe o no tiene stock suficiente en SAP (requerido: {item.CantidadDespachada})."
+                                Mensaje = $"El lote '{loteFinal}' para el material {item.CodigoMaterial} (pos {item.Posicion}) no existe o no tiene stock suficiente en SAP (requerido: {cantBaseRequerida} {(string.IsNullOrWhiteSpace(meinsLips) ? "UN" : meinsLips)})."
                             });
                             return response;
                         }
@@ -919,73 +891,101 @@ public class SapSalidaService : ISapSalidaService
                         _logger.LogWarning(exMchb, "No se pudo consultar stock MCHB para material {Matnr}", matnrPadded);
                     }
 
-                    // Priorizar la unidad interna nativa de SAP leída desde LIPS (ej. KI, ST, UN)
-                    string uom = !string.IsNullOrWhiteSpace(vrkmeLips) ? vrkmeLips : (item.UnidadMedida?.Trim() ?? string.Empty);
-                    if (uom.Equals("CAJ", StringComparison.OrdinalIgnoreCase)) uom = "KI";
-                    if (uom.Equals("UN", StringComparison.OrdinalIgnoreCase) || uom.Equals("UND", StringComparison.OrdinalIgnoreCase)) uom = "ST";
+                    // Priorizar las unidades internas nativas de SAP leídas desde LIPS (VRKME y MEINS)
+                    string uomVenta = !string.IsNullOrWhiteSpace(vrkmeLips) ? vrkmeLips : (item.UnidadMedida?.Trim() ?? string.Empty);
+                    if (uomVenta.Equals("CAJ", StringComparison.OrdinalIgnoreCase)) uomVenta = "KI";
+                    if (uomVenta.Equals("UN", StringComparison.OrdinalIgnoreCase) || uomVenta.Equals("UND", StringComparison.OrdinalIgnoreCase)) uomVenta = "ST";
+                    string uomBase = !string.IsNullOrWhiteSpace(meinsLips) ? meinsLips : uomVenta;
 
-                    // Verificar si en LIPS ya existe una subposición previa (>= 900001) para este lote/material
-                    string? existingSplitPos = lipsPosiciones.Keys
-                        .FirstOrDefault(k => int.TryParse(k, out int p) && p >= 900000 && lipsPosiciones[k].charg == loteFinal);
+                    bool esParcial = lfimgTarget > 0 && cantAjustada < lfimgTarget;
+                    if (esParcial) hayPickingParcial = true;
 
-                    // Determinar si la posición en SAP requiere partición de lotes:
-                    // 1. Si chsplLips == 'X'
-                    // 2. Si se asigna un lote y la posición principal en SAP aún no tenía lote fijado (flujo estándar SD)
-                    bool requiereSplit = (!string.IsNullOrWhiteSpace(loteFinal) && string.IsNullOrWhiteSpace(chargOriginalLips))
-                        || chsplLips == "X"
-                        || !string.IsNullOrWhiteSpace(existingSplitPos);
+                    bool requiereSplitEnPaso1 = string.IsNullOrWhiteSpace(existingSplitPos)
+                        && !string.IsNullOrWhiteSpace(loteFinal)
+                        && (string.IsNullOrWhiteSpace(chargOriginalLips) || chsplLips == "X");
 
-                    if (requiereSplit && !string.IsNullOrWhiteSpace(loteFinal))
+                    if (!string.IsNullOrWhiteSpace(existingSplitPos))
                     {
-                        string subposStr = !string.IsNullOrWhiteSpace(existingSplitPos)
-                            ? existingSplitPos
-                            : nextSplitPos.ToString().PadLeft(6, '0');
+                        // CASO PRINCIPAL (Subposición 900001+ ya creada y commiteada en Paso 0):
+                        // Asignar cantidad de picking (PIKMG) directamente sobre la subposición existente en LIPS,
+                        // sin enviar TAQUI='X' (solo WM), sin ORPOS y sin fila madre fantasma que bloquee PIKMG.
+                        _logger.LogInformation(
+                            "Posición {Pos} -> subposición existente {Subpos} de entrega {Vbeln}: asignando PIKMG={Cant} (VRKME={Vrkme}, MEINS={Meins}, {Umvkz}/{Umvkn}) lote '{Lote}'.",
+                            posFmt, existingSplitPos, vbelnFormateado, cantAjustada, uomVenta, uomBase, umvkz, umvkn, loteFinal);
 
-                        if (string.IsNullOrWhiteSpace(existingSplitPos))
+                        IRfcStructure rowPick = vbpok.Metadata.LineType.CreateStructure();
+                        rowPick.SetValue("VBELN_VL", vbelnFormateado);
+                        rowPick.SetValue("POSNR_VL", existingSplitPos);
+                        rowPick.SetValue("VBELN", vbelnFormateado);
+                        rowPick.SetValue("POSNN", existingSplitPos);
+                        rowPick.SetValue("MATNR", matnrPadded);
+                        rowPick.SetValue("WERKS", werks);
+                        rowPick.SetValue("LGORT", lgort);
+                        rowPick.SetValue("CHARG", loteFinal);
+                        rowPick.SetValue("PIKMG", cantAjustada);
+                        if (!string.IsNullOrWhiteSpace(uomVenta)) { try { rowPick.SetValue("VRKME", uomVenta); } catch { } }
+                        if (!string.IsNullOrWhiteSpace(uomBase)) { try { rowPick.SetValue("MEINS", uomBase); } catch { } }
+                        try { rowPick.SetValue("UMVKZ", umvkz); } catch { }
+                        try { rowPick.SetValue("UMVKN", umvkn); } catch { }
+                        if (esParcial)
                         {
-                            nextSplitPos++;
+                            try { rowPick.SetValue("LIANP", "X"); } catch { }
                         }
+                        vbpok.Append(rowPick);
+                    }
+                    else if (requiereSplitEnPaso1)
+                    {
+                        // FALLBACK: Solo si el Paso 0 no pudo crear la subposición previamente en LIPS
+                        string subposStr = nextSplitPos.ToString().PadLeft(6, '0');
+                        nextSplitPos++;
 
-                        _logger.LogInformation("Posición {Pos} de entrega {Vbeln}: Generando estructura VBPOK con madre 0 y subposición {Subpos} con lote '{Lote}', cantidad {Cant} {Uom}.",
-                            posFmt, vbelnFormateado, subposStr, loteFinal, cantAjustada, uom);
+                        _logger.LogInformation(
+                            "Posición {Pos} de entrega {Vbeln}: Fallback split VBPOK con madre 0 y subposición {Subpos}, lote '{Lote}', PIKMG={Cant} {Uom}.",
+                            posFmt, vbelnFormateado, subposStr, loteFinal, cantAjustada, uomVenta);
 
-                        // Regla SAP oficial para partición de lotes en VBPOK_TAB:
-                        // Fila 1: Posición madre (000010) DEBE llevar PIKMG = 0 para no exigir lote directo.
                         IRfcStructure rowMain = vbpok.Metadata.LineType.CreateStructure();
                         rowMain.SetValue("VBELN_VL", vbelnFormateado);
-                        rowMain.SetValue("POSNR_VL", posFmt); // "000010"
+                        rowMain.SetValue("POSNR_VL", posFmt);
                         rowMain.SetValue("VBELN", vbelnFormateado);
-                        rowMain.SetValue("POSNN", posFmt);    // "000010"
+                        rowMain.SetValue("POSNN", posFmt);
                         rowMain.SetValue("MATNR", matnrPadded);
                         rowMain.SetValue("WERKS", werks);
                         rowMain.SetValue("LGORT", lgort);
-                        rowMain.SetValue("PIKMG", 0m); // Cero en la posición principal
-                        if (!string.IsNullOrWhiteSpace(uom)) { try { rowMain.SetValue("VRKME", uom); } catch { } }
+                        rowMain.SetValue("PIKMG", 0m);
+                        if (!string.IsNullOrWhiteSpace(uomVenta)) { try { rowMain.SetValue("VRKME", uomVenta); } catch { } }
+                        if (!string.IsNullOrWhiteSpace(uomBase)) { try { rowMain.SetValue("MEINS", uomBase); } catch { } }
+                        try { rowMain.SetValue("UMVKZ", umvkz); } catch { }
+                        try { rowMain.SetValue("UMVKN", umvkn); } catch { }
                         try { rowMain.SetValue("LIANP", "X"); } catch { }
                         vbpok.Append(rowMain);
 
-                        // Fila 2: Subposición de partición (900001) con lote, cantidad pickeada y confirmación TAQUI
                         IRfcStructure rowSplit = vbpok.Metadata.LineType.CreateStructure();
                         rowSplit.SetValue("VBELN_VL", vbelnFormateado);
-                        rowSplit.SetValue("POSNR_VL", !string.IsNullOrWhiteSpace(existingSplitPos) ? subposStr : posFmt);
+                        rowSplit.SetValue("POSNR_VL", posFmt);
                         rowSplit.SetValue("VBELN", vbelnFormateado);
-                        rowSplit.SetValue("POSNN", subposStr); // Subposición 900001
+                        rowSplit.SetValue("POSNN", subposStr);
                         try { rowSplit.SetValue("ORPOS", posFmt); } catch { }
                         rowSplit.SetValue("MATNR", matnrPadded);
                         rowSplit.SetValue("CHARG", loteFinal);
                         rowSplit.SetValue("WERKS", werks);
                         rowSplit.SetValue("LGORT", lgort);
                         try { rowSplit.SetValue("LFIMG", cantAjustada); } catch { }
-                        try { rowSplit.SetValue("LGMNG", cantAjustada); } catch { }
+                        try { rowSplit.SetValue("LGMNG", umvkn > 0 ? Math.Round(cantAjustada * umvkz / umvkn, 3) : cantAjustada); } catch { }
                         rowSplit.SetValue("PIKMG", cantAjustada);
-                        if (!string.IsNullOrWhiteSpace(uom)) { try { rowSplit.SetValue("VRKME", uom); } catch { } }
+                        if (!string.IsNullOrWhiteSpace(uomVenta)) { try { rowSplit.SetValue("VRKME", uomVenta); } catch { } }
+                        if (!string.IsNullOrWhiteSpace(uomBase)) { try { rowSplit.SetValue("MEINS", uomBase); } catch { } }
+                        try { rowSplit.SetValue("UMVKZ", umvkz); } catch { }
+                        try { rowSplit.SetValue("UMVKN", umvkn); } catch { }
                         try { rowSplit.SetValue("LIANP", "X"); } catch { }
-                        try { rowSplit.SetValue("TAQUI", "X"); } catch { }
                         vbpok.Append(rowSplit);
                     }
                     else
                     {
-                        // Posición estándar (sin lote o con lote pre-existente en cabecera de posición)
+                        // Posición estándar (sin partición o con lote pre-existente en la posición principal)
+                        _logger.LogInformation(
+                            "Posición estándar {Pos} de entrega {Vbeln}: asignando PIKMG={Cant} (VRKME={Vrkme}, MEINS={Meins}, {Umvkz}/{Umvkn}) lote '{Lote}'.",
+                            posFmt, vbelnFormateado, cantAjustada, uomVenta, uomBase, umvkz, umvkn, loteFinal);
+
                         IRfcStructure row = vbpok.Metadata.LineType.CreateStructure();
                         row.SetValue("VBELN_VL", vbelnFormateado);
                         row.SetValue("POSNR_VL", posFmt);
@@ -999,17 +999,22 @@ public class SapSalidaService : ISapSalidaService
                         row.SetValue("WERKS", werks);
                         row.SetValue("LGORT", lgort);
                         row.SetValue("PIKMG", cantAjustada);
-                        // Solo adaptar cantidad si el pickeo fue parcial inferior a lo solicitado
-                        if (lp.lfimg > 0 && cantAjustada < lp.lfimg)
+                        if (esParcial)
                         {
                             try { row.SetValue("LIANP", "X"); } catch { }
                         }
-                        if (!string.IsNullOrWhiteSpace(uom))
-                        {
-                            try { row.SetValue("VRKME", uom); } catch { }
-                        }
+                        if (!string.IsNullOrWhiteSpace(uomVenta)) { try { row.SetValue("VRKME", uomVenta); } catch { } }
+                        if (!string.IsNullOrWhiteSpace(uomBase)) { try { row.SetValue("MEINS", uomBase); } catch { } }
+                        try { row.SetValue("UMVKZ", umvkz); } catch { }
+                        try { row.SetValue("UMVKN", umvkn); } catch { }
                         vbpok.Append(row);
                     }
+                }
+
+                // Solo ajustar cantidad de entrega automáticamente (KOMUE) si hubo picking parcial
+                if (hayPickingParcial)
+                {
+                    try { vbkok1.SetValue("KOMUE", "X"); } catch { }
                 }
 
                 step1Update.Invoke(destination);
@@ -1118,6 +1123,39 @@ public class SapSalidaService : ISapSalidaService
                 IRfcFunction commitStep1 = repository.CreateFunction("BAPI_TRANSACTION_COMMIT");
                 commitStep1.SetValue("WAIT", "X");
                 commitStep1.Invoke(destination);
+
+                // Registrar estatus real de picking en SAP (VBUP-KOSTA) para trazabilidad operativa
+                try
+                {
+                    IRfcFunction rfcVbup = repository.CreateFunction("RFC_READ_TABLE");
+                    rfcVbup.SetValue("QUERY_TABLE", "VBUP");
+                    rfcVbup.SetValue("DELIMITER", "|");
+                    IRfcTable vOpt = rfcVbup.GetTable("OPTIONS");
+                    IRfcStructure voRow = vOpt.Metadata.LineType.CreateStructure();
+                    voRow.SetValue("TEXT", $"VBELN = '{vbelnFormateado}'");
+                    vOpt.Append(voRow);
+                    IRfcTable vFlds = rfcVbup.GetTable("FIELDS");
+                    foreach (var f in new[] { "POSNR", "KOSTA" })
+                    {
+                        IRfcStructure fRow = vFlds.Metadata.LineType.CreateStructure();
+                        fRow.SetValue("FIELDNAME", f);
+                        vFlds.Append(fRow);
+                    }
+                    rfcVbup.Invoke(destination);
+                    IRfcTable vData = rfcVbup.GetTable("DATA");
+                    var estadosPick = new List<string>();
+                    for (int v = 0; v < vData.RowCount; v++)
+                    {
+                        string[] vp = vData[v].GetString("WA").Split('|');
+                        if (vp.Length >= 2)
+                        {
+                            estadosPick.Add($"{vp[0].Trim()}:KOSTA={vp[1].Trim()}");
+                        }
+                    }
+                    _logger.LogInformation("Paso 1 Picking completado para entrega {Vbeln}. Estados VBUP: {Estados}",
+                        vbelnFormateado, string.Join(", ", estadosPick));
+                }
+                catch { }
 
                 // PASO 2: Contabilizar Salida de Mercancías (PGI / Movimiento 601)
                 IRfcFunction step2Pgi = repository.CreateFunction("WS_DELIVERY_UPDATE");
@@ -1273,6 +1311,125 @@ public class SapSalidaService : ISapSalidaService
         }
 
         return await Task.FromResult(response);
+    }
+
+    private sealed record LipsPosicionInfo(
+        string Posnr,
+        string Uecha,
+        string Matnr,
+        string Werks,
+        string Lgort,
+        string Charg,
+        string Vrkme,
+        string Meins,
+        decimal Lfimg,
+        int Umvkz,
+        int Umvkn,
+        string Chspl);
+
+    /// <summary>
+    /// Consulta LIPS de una entrega con los metadatos necesarios para partición de lotes y asignación de picking (PIKMG).
+    /// </summary>
+    private Dictionary<string, LipsPosicionInfo> ConsultarPosicionesLipsParaDespacho(
+        RfcDestination destination,
+        RfcRepository repository,
+        string vbelnFormateado)
+    {
+        var result = new Dictionary<string, LipsPosicionInfo>();
+        try
+        {
+            IRfcFunction rfcLips = repository.CreateFunction("RFC_READ_TABLE");
+            rfcLips.SetValue("QUERY_TABLE", "LIPS");
+            rfcLips.SetValue("DELIMITER", "|");
+            IRfcTable opt = rfcLips.GetTable("OPTIONS");
+            IRfcStructure oRow = opt.Metadata.LineType.CreateStructure();
+            oRow.SetValue("TEXT", $"VBELN = '{vbelnFormateado}'");
+            opt.Append(oRow);
+
+            IRfcTable flds = rfcLips.GetTable("FIELDS");
+            foreach (var f in new[] { "POSNR", "UECHA", "MATNR", "WERKS", "LGORT", "CHARG", "VRKME", "MEINS", "LFIMG", "UMVKZ", "UMVKN", "CHSPL" })
+            {
+                IRfcStructure fRow = flds.Metadata.LineType.CreateStructure();
+                fRow.SetValue("FIELDNAME", f);
+                flds.Append(fRow);
+            }
+
+            rfcLips.Invoke(destination);
+            IRfcTable data = rfcLips.GetTable("DATA");
+            for (int k = 0; k < data.RowCount; k++)
+            {
+                string[] p = data[k].GetString("WA").Split('|');
+                if (p.Length >= 9)
+                {
+                    string posnr = p[0].Trim().PadLeft(6, '0');
+                    string uecha = string.IsNullOrWhiteSpace(p[1]) ? "" : p[1].Trim().PadLeft(6, '0');
+                    if (uecha == "000000") uecha = "";
+                    string matnr = p[2].Trim().PadLeft(18, '0');
+                    string werks = p[3].Trim();
+                    string lgort = p[4].Trim();
+                    string charg = p[5].Trim();
+                    string vrkme = p[6].Trim();
+                    string meins = p[7].Trim();
+                    decimal.TryParse(p[8].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out decimal lfimg);
+                    int.TryParse(p.Length > 9 ? p[9].Trim() : "1", out int umvkz);
+                    int.TryParse(p.Length > 10 ? p[10].Trim() : "1", out int umvkn);
+                    string chspl = p.Length > 11 ? p[11].Trim() : "";
+
+                    result[posnr] = new LipsPosicionInfo(
+                        posnr,
+                        uecha,
+                        matnr,
+                        werks,
+                        lgort,
+                        charg,
+                        vrkme,
+                        meins,
+                        lfimg,
+                        umvkz > 0 ? umvkz : 1,
+                        umvkn > 0 ? umvkn : 1,
+                        chspl);
+                }
+            }
+        }
+        catch (Exception exLips)
+        {
+            _logger.LogWarning(exLips, "No se pudo consultar LIPS para entrega {Vbeln}", vbelnFormateado);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Busca una subposición de partición de lote (>= 900001) en LIPS asociada a la posición madre y lote dados.
+    /// </summary>
+    private static string? BuscarSubposicionLoteEnLips(
+        Dictionary<string, LipsPosicionInfo> lipsPosiciones,
+        string posMadreFmt,
+        string matnrPadded,
+        string lote,
+        HashSet<string>? excluidas)
+    {
+        if (string.IsNullOrWhiteSpace(lote)) return null;
+
+        bool EsDisponible(string k) => excluidas == null || !excluidas.Contains(k);
+
+        // 1. Coincidencia exacta por posición superior (UECHA) + lote
+        var exacta = lipsPosiciones.Values.FirstOrDefault(lp =>
+            int.TryParse(lp.Posnr, out int p) && p >= 900000
+            && EsDisponible(lp.Posnr)
+            && string.Equals(lp.Uecha, posMadreFmt, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(lp.Charg, lote, StringComparison.OrdinalIgnoreCase));
+
+        if (exacta != null) return exacta.Posnr;
+
+        // 2. Fallback por material + lote (en caso de entregas donde UECHA no venga poblado)
+        var porMaterial = lipsPosiciones.Values.FirstOrDefault(lp =>
+            int.TryParse(lp.Posnr, out int p) && p >= 900000
+            && EsDisponible(lp.Posnr)
+            && string.Equals(lp.Matnr, matnrPadded, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(lp.Charg, lote, StringComparison.OrdinalIgnoreCase));
+
+        return porMaterial?.Posnr;
     }
 
     /// <summary>
